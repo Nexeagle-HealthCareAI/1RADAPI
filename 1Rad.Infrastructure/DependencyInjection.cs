@@ -27,6 +27,13 @@ public static class DependencyInjection
                     errorNumbersToAdd: null)));
 
         services.AddScoped<IApplicationDbContext>(provider => provider.GetRequiredService<ApplicationDbContext>());
+
+        // CT Calculations (/ct): its own tables in the same database, its own context, so it
+        // never sees the centre-scoped 1Rad model or its filters (schema 122_ct_calculations.sql).
+        services.AddDbContext<CtCalc.CtDbContext>(options =>
+            options.UseSqlServer(
+                configuration.GetConnectionString("DefaultConnection"),
+                sql => sql.EnableRetryOnFailure(maxRetryCount: 5, maxRetryDelay: TimeSpan.FromSeconds(10), errorNumbersToAdd: null)));
         
         services.AddHttpClient<ISmsService, WhatsAppSmsService>();
         services.AddHttpClient<IAnthropicService, AnthropicService>();
