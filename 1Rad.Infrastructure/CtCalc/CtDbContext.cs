@@ -47,6 +47,7 @@ public class CtDbContext : DbContext
             e.Property(x => x.Platform).HasMaxLength(100);
             e.Property(x => x.UserAgent).HasMaxLength(400);
             e.Property(x => x.BlockedByName).HasMaxLength(100);
+            e.HasOne<CtPerson>().WithMany().HasForeignKey(x => x.LastPersonId).OnDelete(DeleteBehavior.Restrict);
         });
         b.Entity<CtSession>(e =>
         {
@@ -54,6 +55,10 @@ public class CtDbContext : DbContext
             e.HasKey(x => x.SessionId);
             e.Property(x => x.TokenHash).HasMaxLength(64).IsFixedLength().IsUnicode(false);
             e.HasIndex(x => x.TokenHash).IsUnique();
+            // The foreign keys must be known here too, so a new person or device is
+            // saved before the rows that point at it (SQL Server checks the order).
+            e.HasOne<CtDevice>().WithMany().HasForeignKey(x => x.DeviceId).OnDelete(DeleteBehavior.Restrict);
+            e.HasOne<CtPerson>().WithMany().HasForeignKey(x => x.PersonId).OnDelete(DeleteBehavior.Restrict);
         });
         b.Entity<CtStudy>(e =>
         {
@@ -112,6 +117,7 @@ public class CtDbContext : DbContext
             e.Property(x => x.DeletedByName).HasMaxLength(100);
             e.Property(x => x.RowVersion).IsRowVersion();
             e.HasIndex(x => new { x.ExpenseDate, x.IsDeleted });
+            e.HasOne<CtConstantCost>().WithMany().HasForeignKey(x => x.ConstantCostId).OnDelete(DeleteBehavior.Restrict);
         });
         b.Entity<CtActivity>(e =>
         {
