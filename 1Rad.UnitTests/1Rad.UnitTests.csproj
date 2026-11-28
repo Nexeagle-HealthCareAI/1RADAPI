@@ -26,6 +26,8 @@
     <ProjectReference Include="..\1Rad.Domain\1Rad.Domain.csproj" />
     <ProjectReference Include="..\1Rad.Application\1Rad.Application.csproj" />
     <ProjectReference Include="..\1Rad.Infrastructure\1Rad.Infrastructure.csproj" />
+    <!-- CT Calculations controller tests (CtCalc/CtControllersTests.cs). -->
+    <ProjectReference Include="..\1RadAPI\1RadAPI.csproj" />
   </ItemGroup>
 
 </Project>
