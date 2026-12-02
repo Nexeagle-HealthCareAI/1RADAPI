@@ -73,7 +73,7 @@ Done on 30 Oct 2026:
 Also done (30 Oct 2026, second pass):
 
 - **Shared rate limits** — `[DistributedRateLimit]` counts in `dbo.RateLimitCounters`
-  (DB script 100), so the limit is the same however many instances run. The old OTP
+  (DB script 123), so the limit is the same however many instances run. The old OTP
   limit was ONE bucket for the whole platform (5 OTPs per 10 min for everyone); it is
   now per mobile number plus a platform ceiling. Login, forgot-password and
   verify-reset-code are now limited per identifier too. Fails open (logs a warning) if

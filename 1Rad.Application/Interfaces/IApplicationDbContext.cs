@@ -56,6 +56,7 @@ public interface IApplicationDbContext
     DbSet<ApprovedReportCase> ApprovedReportCases { get; }
     DbSet<AuditLog> AuditLogs { get; }
     DbSet<StudyAnnotation> StudyAnnotations { get; }
+    DbSet<StudyShare> StudyShares { get; }
     DbSet<JobRun> JobRuns { get; }
     DbSet<IntegrationClient> IntegrationClients { get; }
     DbSet<DayClose> DayCloses { get; }

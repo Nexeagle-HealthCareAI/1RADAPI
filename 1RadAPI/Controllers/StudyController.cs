@@ -805,6 +805,381 @@ namespace _1RadAPI.Controllers
             return Ok(new { success = true, data = new { token, expiresAt, ttlHours = 24 } });
         }
 
+        // ── Stored share links (Dec 2026) ───────────────────────────────────
+        // A stored link can be listed, stopped, given a 4-digit code, last
+        // longer than a day, and carry the signed report with the pictures.
+        // Its secret starts with "s_" so the public endpoint can tell it from
+        // the older stateless token; only a hash of the secret is stored.
+        private const string StoredSharePrefix = "s_";
+        private const int MaxSharePinFailures = 5;
+
+        private static string Sha256Hex(string value)
+        {
+            var bytes = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value));
+            return Convert.ToHexString(bytes).ToLowerInvariant();
+        }
+
+        private static string SharePinHash(Guid shareId, string pin) => Sha256Hex($"{shareId:N}:{pin}");
+
+        private static object ShareDto(StudyShare sh, DateTime nowUtc) => new
+        {
+            id = sh.Id,
+            purpose = sh.Purpose,
+            recipientName = sh.RecipientName,
+            recipientMobile = sh.RecipientMobile,
+            includeReport = sh.IncludeReport,
+            includePictures = sh.IncludePictures,
+            includeHistory = sh.IncludeHistory,
+            hasPin = sh.PinHash != null,
+            pinLocked = sh.FailedPinCount >= MaxSharePinFailures,
+            expiresAt = sh.ExpiresAt,
+            createdAt = sh.CreatedAt,
+            firstOpenedAt = sh.FirstOpenedAt,
+            lastOpenedAt = sh.LastOpenedAt,
+            openCount = sh.OpenCount,
+            completedAt = sh.CompletedAt,
+            active = sh.RevokedAt == null && (sh.ExpiresAt == null || sh.ExpiresAt > nowUtc),
+        };
+
+        /// <summary>
+        /// Create a stored share link. Returns the link secret (and the 4-digit
+        /// code, when asked for) ONCE; neither can be read back later.
+        /// </summary>
+        [HttpPost("studies/{studyId:guid}/shares")]
+        [RequiresModule(ModuleConstants.Pacs)]
+        public async Task<IActionResult> CreateStoredShare(Guid studyId, [FromBody] StudyShareCreateRequest request)
+        {
+            request ??= new StudyShareCreateRequest();
+            var study = await _context.ImagingStudies.FirstOrDefaultAsync(s => s.Id == studyId);
+            if (study == null)
+                return NotFound(new { success = false, error = "Imaging study not found." });
+
+            var purpose = (request.Purpose ?? StudySharePurpose.Anyone).Trim().ToUpperInvariant();
+            if (!StudySharePurpose.All.Contains(purpose))
+                return BadRequest(new { success = false, error = "Unknown purpose." });
+
+            var includeReport = purpose != StudySharePurpose.Outside && (request.IncludeReport ?? true);
+            var includePictures = purpose == StudySharePurpose.Outside || (request.IncludePictures ?? true);
+            if (!includeReport && !includePictures)
+                return BadRequest(new { success = false, error = "Choose the report, the pictures, or both." });
+
+            // 0 = until stopped. Anything else is clamped to between one hour and 90 days.
+            DateTime? expiresAt = null;
+            var hours = request.ExpiresInHours ?? 24 * 7;
+            if (hours > 0) expiresAt = DateTime.UtcNow.AddHours(Math.Clamp(hours, 1, 24 * 90));
+
+            var secret = StoredSharePrefix + Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(24))
+                .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            var share = new StudyShare
+            {
+                HospitalId = study.HospitalId,
+                ImagingStudyId = study.Id,
+                TokenHash = Sha256Hex(secret),
+                Purpose = purpose,
+                RecipientName = string.IsNullOrWhiteSpace(request.RecipientName) ? null : request.RecipientName.Trim()[..Math.Min(120, request.RecipientName.Trim().Length)],
+                RecipientMobile = string.IsNullOrWhiteSpace(request.RecipientMobile) ? null : new string(request.RecipientMobile.Where(c => char.IsDigit(c) || c == '+').Take(20).ToArray()),
+                IncludeReport = includeReport,
+                IncludePictures = includePictures,
+                IncludeHistory = purpose == StudySharePurpose.Outside && (request.IncludeHistory ?? true),
+                ExpiresAt = expiresAt,
+                CreatedByUserId = _userContext.UserId,
+            };
+
+            // A link that lets someone write and sign a report always has a code, and says who it is for.
+            if (purpose == StudySharePurpose.Outside && string.IsNullOrWhiteSpace(share.RecipientName))
+                return BadRequest(new { success = false, error = "Write the name of the doctor who will report." });
+
+            string? pin = null;
+            if (request.RequirePin == true || purpose == StudySharePurpose.Outside)
+            {
+                pin = System.Security.Cryptography.RandomNumberGenerator.GetInt32(0, 10000).ToString("D4");
+                share.PinHash = SharePinHash(share.Id, pin);
+            }
+
+            _context.StudyShares.Add(share);
+            await _context.SaveChangesAsync(default);
+
+            return Ok(new { success = true, data = new { token = secret, pin, share = ShareDto(share, DateTime.UtcNow) } });
+        }
+
+        /// <summary>Who can see this study now: its share links that are neither stopped nor ended.</summary>
+        [HttpGet("studies/{studyId:guid}/shares")]
+        [RequiresModule(ModuleConstants.Pacs)]
+        public async Task<IActionResult> ListStoredShares(Guid studyId, CancellationToken cancellationToken)
+        {
+            var now = DateTime.UtcNow;
+            var rows = await _context.StudyShares
+                .AsNoTracking()
+                .Where(sh => sh.ImagingStudyId == studyId && sh.RevokedAt == null && (sh.ExpiresAt == null || sh.ExpiresAt > now))
+                .OrderByDescending(sh => sh.CreatedAt)
+                .Take(50)
+                .ToListAsync(cancellationToken);
+            return Ok(new { success = true, data = rows.Select(sh => ShareDto(sh, now)).ToList() });
+        }
+
+        /// <summary>Stop a share link at once. Stopping twice is fine.</summary>
+        [HttpDelete("shares/{shareId:guid}")]
+        [RequiresModule(ModuleConstants.Pacs)]
+        public async Task<IActionResult> StopStoredShare(Guid shareId)
+        {
+            var share = await _context.StudyShares.FirstOrDefaultAsync(sh => sh.Id == shareId);
+            if (share == null)
+                return NotFound(new { success = false, error = "Share link not found." });
+            if (share.RevokedAt == null)
+            {
+                share.RevokedAt = DateTime.UtcNow;
+                await _context.SaveChangesAsync(default);
+            }
+            return Ok(new { success = true });
+        }
+
+        /// <summary>
+        /// Resolve a stored link's secret for the public endpoint. Returns an
+        /// error result when the link is unknown, stopped, ended, or its code is
+        /// missing or wrong; otherwise the share row (tracked, so the open can
+        /// be recorded).
+        /// </summary>
+        private async Task<(StudyShare? share, IActionResult? error)> ResolveStoredShareAsync(string token, CancellationToken cancellationToken)
+        {
+            var hash = Sha256Hex(token);
+            var share = await _context.StudyShares
+                .IgnoreQueryFilters()
+                .FirstOrDefaultAsync(sh => sh.TokenHash == hash, cancellationToken);
+            if (share == null || share.RevokedAt != null)
+                return (null, NotFound(new { success = false, code = "SHARE_INVALID", error = "This share link is not valid." }));
+            if (share.ExpiresAt != null && share.ExpiresAt <= DateTime.UtcNow)
+                return (null, StatusCode(StatusCodes.Status410Gone, new { success = false, code = "SHARE_EXPIRED", error = "This share link has expired." }));
+
+            if (share.PinHash != null)
+            {
+                if (share.FailedPinCount >= MaxSharePinFailures)
+                    return (null, StatusCode(StatusCodes.Status423Locked, new { success = false, code = "SHARE_PIN_LOCKED", error = "Too many wrong codes. Ask the centre for a new link." }));
+                // 403, not 401: the web app treats 401 as "your login ended" and would send the visitor to the sign-in page.
+                var pin = Request.Headers["X-Share-Pin"].ToString().Trim();
+                if (string.IsNullOrEmpty(pin))
+                    return (null, StatusCode(StatusCodes.Status403Forbidden, new { success = false, code = "SHARE_PIN_REQUIRED", error = "Enter the 4-digit code." }));
+                var presented = System.Text.Encoding.ASCII.GetBytes(SharePinHash(share.Id, pin));
+                var expected = System.Text.Encoding.ASCII.GetBytes(share.PinHash);
+                if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(presented, expected))
+                {
+                    share.FailedPinCount += 1;
+                    try { await _context.SaveChangesAsync(cancellationToken); } catch { /* the refusal below still stands */ }
+                    return (null, StatusCode(StatusCodes.Status403Forbidden, new { success = false, code = "SHARE_PIN_WRONG", error = "That code is not right.", triesLeft = Math.Max(0, MaxSharePinFailures - share.FailedPinCount) }));
+                }
+                share.FailedPinCount = 0;
+            }
+            return (share, null);
+        }
+
+        // ── Outside reporting: write and sign through the link ──────────────
+        // Decision (Dec 2026): a report signed by the outside doctor is issued
+        // directly, with no second sign-off at the centre. Who signed is the
+        // person holding the link AND its 4-digit code, under the name and
+        // registration number they type; all of it is written to the report's
+        // audit chain. This is a weaker proof of identity than a staff
+        // password sign-off, and the audit event says so ("via share link").
+        private const int MaxOutsideReportChars = 400_000;
+
+        private IQueryable<DiagnosticReport> ReportsForStudy(ImagingStudy study) =>
+            _context.DiagnosticReports
+                .IgnoreQueryFilters()
+                .Where(r => r.HospitalId == study.HospitalId
+                         && (r.ImagingStudyId == study.Id
+                             || (study.AppointmentId != null && r.AppointmentId == study.AppointmentId
+                                 && (study.AppointmentServiceId == null || r.AppointmentServiceId == null || r.AppointmentServiceId == study.AppointmentServiceId))));
+
+        private static object OutsideReportDto(DiagnosticReport? r) => new
+        {
+            findings = r?.Findings ?? string.Empty,
+            impression = r?.Impression ?? string.Empty,
+            advice = r?.Advice ?? string.Empty,
+            status = r?.Status ?? ReportStatuses.Draft,
+            locked = r != null && ReportStatuses.IsLocked(r.Status),
+            signerName = r?.SignerName,
+            signerCredentials = r?.SignerCredentials,
+            signedAt = r?.SignedAt,
+            updatedAt = r?.UpdatedAt,
+        };
+
+        /// <summary>Resolve a link that allows writing: a live OUTSIDE share and its study.</summary>
+        private async Task<(StudyShare? share, ImagingStudy? study, IActionResult? error)> ResolveOutsideShareAsync(string token, CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrEmpty(token) || !token.StartsWith(StoredSharePrefix, StringComparison.Ordinal))
+                return (null, null, NotFound(new { success = false, code = "SHARE_INVALID", error = "This share link is not valid." }));
+            var (share, shareError) = await ResolveStoredShareAsync(token, cancellationToken);
+            if (shareError != null) return (null, null, shareError);
+            if (share!.Purpose != StudySharePurpose.Outside)
+                return (null, null, StatusCode(StatusCodes.Status403Forbidden, new { success = false, code = "SHARE_READ_ONLY", error = "This link is for viewing only." }));
+            var study = await _context.ImagingStudies.IgnoreQueryFilters().FirstOrDefaultAsync(st => st.Id == share.ImagingStudyId, cancellationToken);
+            if (study == null)
+                return (null, null, NotFound(new { success = false, code = "SHARE_INVALID", error = "The shared study no longer exists." }));
+            return (share, study, null);
+        }
+
+        /// <summary>The outside doctor's draft (or the signed report).</summary>
+        [HttpGet("shared/{token}/report")]
+        [Microsoft.AspNetCore.Authorization.AllowAnonymous]
+        public async Task<IActionResult> GetOutsideReport(string token, CancellationToken cancellationToken)
+        {
+            var (share, study, error) = await ResolveOutsideShareAsync(token, cancellationToken);
+            if (error != null) return error;
+            var report = await ReportsForStudy(study!).AsNoTracking().OrderBy(r => r.CreatedAt).FirstOrDefaultAsync(cancellationToken);
+            return Ok(new { success = true, data = OutsideReportDto(report), canWrite = share!.CompletedAt == null && !(report != null && ReportStatuses.IsLocked(report.Status)) });
+        }
+
+        /// <summary>Save the outside doctor's draft. Always a draft; signing is a separate step.</summary>
+        [HttpPut("shared/{token}/report")]
+        [Microsoft.AspNetCore.Authorization.AllowAnonymous]
+        public async Task<IActionResult> SaveOutsideReport(string token, [FromBody] OutsideReportRequest request, CancellationToken cancellationToken)
+        {
+            var (share, study, error) = await ResolveOutsideShareAsync(token, cancellationToken);
+            if (error != null) return error;
+            request ??= new OutsideReportRequest();
+            var findings = request.Findings ?? string.Empty;
+            var impression = request.Impression ?? string.Empty;
+            var advice = request.Advice ?? string.Empty;
+            if (findings.Length + impression.Length + advice.Length > MaxOutsideReportChars)
+                return BadRequest(new { success = false, error = "The report is too long to save." });
+            if (share!.CompletedAt != null)
+                return Conflict(new { success = false, code = "REPORT_LOCKED", error = "This report is already signed." });
+
+            var report = await ReportsForStudy(study!).OrderBy(r => r.CreatedAt).FirstOrDefaultAsync(cancellationToken);
+            if (report != null && ReportStatuses.IsLocked(report.Status))
+                return Conflict(new { success = false, code = "REPORT_LOCKED", error = "This report is already signed." });
+
+            if (report == null)
+            {
+                // A study linked to a visit keeps its report on the visit (and on the
+                // test, when the visit has one test), exactly as a report written at the centre.
+                Guid? serviceId = study!.AppointmentServiceId;
+                if (study.AppointmentId != null && serviceId == null)
+                {
+                    var live = await _context.AppointmentServices.IgnoreQueryFilters()
+                        .Where(sv => sv.AppointmentId == study.AppointmentId && sv.DeletedAt == null)
+                        .Select(sv => sv.Id).ToListAsync(cancellationToken);
+                    if (live.Count > 1)
+                        return Conflict(new { success = false, code = "REPORT_NEEDS_TEST", error = "This visit has more than one test. Please ask the centre which one these pictures belong to." });
+                    if (live.Count == 1) serviceId = live[0];
+                }
+                report = new DiagnosticReport
+                {
+                    Id = Guid.NewGuid(),
+                    HospitalId = study.HospitalId,
+                    AppointmentId = study.AppointmentId,
+                    ImagingStudyId = study.AppointmentId == null ? (Guid?)study.Id : null,
+                    AppointmentServiceId = study.AppointmentId == null ? null : serviceId,
+                    ReportingMode = "Narrative Editor",
+                    CreatedAt = DateTime.UtcNow,
+                };
+                _context.DiagnosticReports.Add(report);
+            }
+            report.Findings = findings;
+            report.Impression = impression;
+            report.Advice = advice;
+            report.UpdatedAt = DateTime.UtcNow;
+            await _context.SaveChangesAsync(cancellationToken);
+            return Ok(new { success = true, data = OutsideReportDto(report) });
+        }
+
+        /// <summary>
+        /// Sign the saved draft as Final. Mirrors FinalizeReportCommand (content
+        /// hash, audit chain, visit and test moved to REPORTED) with the outside
+        /// doctor's typed name and registration in place of a staff account.
+        /// </summary>
+        [HttpPost("shared/{token}/report/sign")]
+        [Microsoft.AspNetCore.Authorization.AllowAnonymous]
+        public async Task<IActionResult> SignOutsideReport(string token, [FromBody] OutsideSignRequest request, CancellationToken cancellationToken)
+        {
+            var (share, study, error) = await ResolveOutsideShareAsync(token, cancellationToken);
+            if (error != null) return error;
+            var signerName = (request?.SignerName ?? string.Empty).Trim();
+            var credentials = (request?.Credentials ?? string.Empty).Trim();
+            if (signerName.Length < 3 || credentials.Length < 2)
+                return BadRequest(new { success = false, error = "Write your name, and your qualification and registration number." });
+            if (signerName.Length > 120) signerName = signerName[..120];
+            if (credentials.Length > 160) credentials = credentials[..160];
+            if (share!.CompletedAt != null)
+                return Conflict(new { success = false, code = "REPORT_LOCKED", error = "This report is already signed." });
+
+            var report = await ReportsForStudy(study!).OrderBy(r => r.CreatedAt).FirstOrDefaultAsync(cancellationToken);
+            if (report == null)
+                return BadRequest(new { success = false, error = "There is no saved report to sign yet." });
+            if (ReportStatuses.IsLocked(report.Status))
+                return Conflict(new { success = false, code = "REPORT_LOCKED", error = "This report is already signed." });
+            if (string.IsNullOrWhiteSpace(report.Impression) && string.IsNullOrWhiteSpace(report.Findings))
+                return BadRequest(new { success = false, error = "Write the findings or the impression before signing." });
+
+            var nowUtc = DateTime.UtcNow;
+            var contentHash = _1Rad.Application.Common.ReportHashing.HashContent(report.Findings, report.Impression, report.Advice);
+            report.Status = ReportStatuses.Final;
+            report.IsFinalized = true;
+            report.FinalizedAt = nowUtc;
+            report.SignedByUserId = null; // not a staff account
+            report.SignerName = signerName;
+            report.SignerCredentials = credentials;
+            report.SignedAt = nowUtc;
+            report.SignedContentHash = contentHash;
+            report.UpdatedAt = nowUtc;
+
+            var prevHash = await _context.ReportAuditEvents
+                .IgnoreQueryFilters()
+                .Where(e => e.ReportId == report.Id)
+                .OrderByDescending(e => e.Timestamp)
+                .Select(e => e.ContentHash)
+                .FirstOrDefaultAsync(cancellationToken);
+            _context.ReportAuditEvents.Add(new ReportAuditEvent
+            {
+                Id = Guid.NewGuid(),
+                ReportId = report.Id,
+                HospitalId = report.HospitalId,
+                EventType = ReportAuditEventTypes.SignedFinal,
+                ActorUserId = null,
+                ActorName = $"{signerName} (outside doctor, via share link {share.Id:N}, mobile {share.RecipientMobile ?? "not given"})",
+                Timestamp = nowUtc,
+                ContentHash = contentHash,
+                PreviousHash = prevHash,
+            });
+
+            // The visit and its test move to REPORTED, as when the centre signs.
+            if (report.AppointmentId != null)
+            {
+                var appointment = await _context.Appointments.IgnoreQueryFilters()
+                    .FirstOrDefaultAsync(a => a.AppointmentId == report.AppointmentId, cancellationToken);
+                if (appointment != null)
+                {
+                    var allReported = true;
+                    if (report.AppointmentServiceId != null)
+                    {
+                        var services = await _context.AppointmentServices.IgnoreQueryFilters()
+                            .Where(sv => sv.AppointmentId == appointment.AppointmentId && sv.DeletedAt == null)
+                            .ToListAsync(cancellationToken);
+                        var mine = services.FirstOrDefault(sv => sv.Id == report.AppointmentServiceId);
+                        if (mine != null && mine.Status != "DELIVERED")
+                        {
+                            mine.Status = "REPORTED";
+                            mine.ReportedAt ??= nowUtc;
+                            mine.ScanCompletedAt ??= mine.ReportedAt;
+                        }
+                        var others = services.Where(sv => sv.Id != report.AppointmentServiceId).Select(sv => sv.Id).ToList();
+                        if (others.Count > 0)
+                        {
+                            var done = await _context.DiagnosticReports.IgnoreQueryFilters()
+                                .Where(r => r.AppointmentId == appointment.AppointmentId && r.AppointmentServiceId.HasValue
+                                         && others.Contains(r.AppointmentServiceId.Value) && r.IsFinalized)
+                                .CountAsync(cancellationToken);
+                            allReported = done == others.Count;
+                        }
+                    }
+                    if (allReported && appointment.Status != "DELIVERED") appointment.Status = "REPORTED";
+                }
+            }
+
+            share.CompletedAt = nowUtc;
+            share.ReportId = report.Id;
+            await _context.SaveChangesAsync(cancellationToken);
+            return Ok(new { success = true, data = OutsideReportDto(report) });
+        }
+
         /// <summary>
         /// Public manifest for a shared study — no auth, gated entirely by the
         /// signed token. Returns 410 (SHARE_EXPIRED) once the 24h window passes
@@ -815,11 +1190,26 @@ namespace _1RadAPI.Controllers
         [Microsoft.AspNetCore.Authorization.AllowAnonymous]
         public async Task<IActionResult> GetSharedManifest(string token, CancellationToken cancellationToken)
         {
-            var (status, studyId, _) = _shareTokens.Validate(token);
-            if (status == ShareTokenStatus.Invalid)
-                return NotFound(new { success = false, code = "SHARE_INVALID", error = "This share link is not valid." });
-            if (status == ShareTokenStatus.Expired)
-                return StatusCode(StatusCodes.Status410Gone, new { success = false, code = "SHARE_EXPIRED", error = "This share link has expired." });
+            // Stored links (secret starts with "s_") carry their own rules; the
+            // older stateless 24-hour token keeps working exactly as before.
+            StudyShare? share = null;
+            Guid studyId;
+            if (!string.IsNullOrEmpty(token) && token.StartsWith(StoredSharePrefix, StringComparison.Ordinal))
+            {
+                var (found, shareError) = await ResolveStoredShareAsync(token, cancellationToken);
+                if (shareError != null) return shareError;
+                share = found;
+                studyId = share!.ImagingStudyId;
+            }
+            else
+            {
+                var (status, tokenStudyId, _) = _shareTokens.Validate(token);
+                if (status == ShareTokenStatus.Invalid)
+                    return NotFound(new { success = false, code = "SHARE_INVALID", error = "This share link is not valid." });
+                if (status == ShareTokenStatus.Expired)
+                    return StatusCode(StatusCodes.Status410Gone, new { success = false, code = "SHARE_EXPIRED", error = "This share link has expired." });
+                studyId = tokenStudyId;
+            }
 
             // Valid token → resolve across tenants (no auth context here).
             var study = await _context.ImagingStudies
@@ -828,12 +1218,84 @@ namespace _1RadAPI.Controllers
             if (study == null)
                 return NotFound(new { success = false, code = "SHARE_INVALID", error = "The shared study no longer exists." });
 
-            var assets = await _context.StudyAssets
-                .IgnoreQueryFilters()
-                .Where(a => a.ImagingStudyId == study.Id)
-                .Include(a => a.Slices)
-                .OrderByDescending(a => a.UploadedAt)
-                .ToListAsync(cancellationToken);
+            // A stored link may be report-only: then no picture addresses are handed out at all.
+            var withPictures = share == null || share.IncludePictures;
+            var assets = !withPictures
+                ? new List<StudyAsset>()
+                : await _context.StudyAssets
+                    .IgnoreQueryFilters()
+                    .Where(a => a.ImagingStudyId == study.Id)
+                    .Include(a => a.Slices)
+                    .OrderByDescending(a => a.UploadedAt)
+                    .ToListAsync(cancellationToken);
+
+            // What a stored link adds: the centre's name, the signed report, and
+            // (for an outside reporting request) the history from the front desk.
+            // Mobile numbers and addresses are never part of this answer.
+            object? reportDto = null;
+            string? history = null;
+            string? referredBy = null;
+            string? centreName = null;
+            if (share != null)
+            {
+                centreName = await _context.Hospitals
+                    .IgnoreQueryFilters()
+                    .Where(h => h.HospitalId == study.HospitalId)
+                    .Select(h => h.HospitalName)
+                    .FirstOrDefaultAsync(cancellationToken);
+
+                if (share.IncludeReport || share.Purpose == StudySharePurpose.Outside)
+                {
+                    var report = await _context.DiagnosticReports
+                        .IgnoreQueryFilters()
+                        .AsNoTracking()
+                        .Where(r => r.HospitalId == study.HospitalId
+                                 && (r.ImagingStudyId == study.Id
+                                     || (study.AppointmentId != null && r.AppointmentId == study.AppointmentId
+                                         && (study.AppointmentServiceId == null || r.AppointmentServiceId == null || r.AppointmentServiceId == study.AppointmentServiceId)))
+                                 && (r.IsFinalized || r.Status == "Final" || r.Status == "Addended"))
+                        .OrderByDescending(r => r.SignedAt ?? r.FinalizedAt)
+                        .FirstOrDefaultAsync(cancellationToken);
+                    if (report != null)
+                    {
+                        // Structured (JSON) findings are not readable as a page; send the narrative kind only.
+                        var findings = report.Findings ?? string.Empty;
+                        reportDto = new
+                        {
+                            impression = report.Impression,
+                            advice = report.Advice,
+                            findingsHtml = findings.TrimStart().StartsWith("{") || findings.TrimStart().StartsWith("[") ? null : findings,
+                            signerName = report.SignerName,
+                            signerCredentials = report.SignerCredentials,
+                            signedAt = report.SignedAt ?? report.FinalizedAt,
+                            status = report.Status,
+                        };
+                    }
+                }
+
+                if (study.AppointmentId != null && (share.IncludeHistory || share.Purpose == StudySharePurpose.Referrer))
+                {
+                    var visit = await _context.Appointments
+                        .IgnoreQueryFilters()
+                        .AsNoTracking()
+                        .Where(a => a.AppointmentId == study.AppointmentId)
+                        .Select(a => new { a.Notes, a.ReferredBy })
+                        .FirstOrDefaultAsync(cancellationToken);
+                    if (share.IncludeHistory) history = visit?.Notes;
+                    referredBy = visit?.ReferredBy;
+                }
+
+                // Record the open. Never let bookkeeping stop someone seeing the study.
+                try
+                {
+                    var now = DateTime.UtcNow;
+                    share.FirstOpenedAt ??= now;
+                    share.LastOpenedAt = now;
+                    share.OpenCount += 1;
+                    await _context.SaveChangesAsync(cancellationToken);
+                }
+                catch { /* viewing matters more than the counter */ }
+            }
 
             return Ok(new
             {
@@ -848,6 +1310,22 @@ namespace _1RadAPI.Controllers
                     studyDate = study.StudyDate,
                     studyDescription = study.StudyDescription,
                     assets = BuildManifestAssetDtos(assets),
+                    // null for the older stateless links
+                    share = share == null ? null : new
+                    {
+                        purpose = share.Purpose,
+                        recipientName = share.RecipientName,
+                        expiresAt = share.ExpiresAt,
+                        includeReport = share.IncludeReport,
+                        includePictures = share.IncludePictures,
+                        // an outside doctor may write until they sign (or the centre signs first)
+                        canWrite = share.Purpose == StudySharePurpose.Outside && share.CompletedAt == null && reportDto == null,
+                        completedAt = share.CompletedAt,
+                    },
+                    centreName,
+                    referredBy,
+                    history,
+                    report = reportDto,
                 },
             });
         }
@@ -2715,6 +3193,34 @@ namespace _1RadAPI.Controllers
     {
         public Guid AssetId { get; set; }
         public List<string> InstanceUrls { get; set; } = new();
+    }
+
+    public class StudyShareCreateRequest
+    {
+        /// <summary>REFERRER, ANYONE or OUTSIDE (see StudySharePurpose).</summary>
+        public string? Purpose { get; set; }
+        public string? RecipientName { get; set; }
+        public string? RecipientMobile { get; set; }
+        public bool? IncludeReport { get; set; }
+        public bool? IncludePictures { get; set; }
+        public bool? IncludeHistory { get; set; }
+        /// <summary>Hours the link works for. 0 = until stopped. Default 7 days.</summary>
+        public int? ExpiresInHours { get; set; }
+        public bool? RequirePin { get; set; }
+    }
+
+    public class OutsideReportRequest
+    {
+        public string? Findings { get; set; }
+        public string? Impression { get; set; }
+        public string? Advice { get; set; }
+    }
+
+    public class OutsideSignRequest
+    {
+        public string? SignerName { get; set; }
+        /// <summary>Qualification and registration number, as it should print under the name.</summary>
+        public string? Credentials { get; set; }
     }
 
     public class StudyAssignRequest

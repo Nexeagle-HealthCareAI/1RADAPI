@@ -10,7 +10,7 @@ using Microsoft.Extensions.Logging;
 namespace _1Rad.Infrastructure.Services;
 
 /// <summary>
-/// IDistributedRateLimiter over dbo.RateLimitCounters (DB script 100). One atomic
+/// IDistributedRateLimiter over dbo.RateLimitCounters (DB script 123). One atomic
 /// upsert-and-increment per hit (UPDLOCK + HOLDLOCK, like SequenceCounters), so the
 /// count is exact across instances. If the table is missing (script 100 not yet
 /// applied) or the database is unreachable it fails OPEN with a warning: a limiter
@@ -109,7 +109,7 @@ SELECT @v;";
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogWarning(ex, "Rate limiter unavailable for {Key}; allowing the request (is DB script 100 applied?).", key);
+            _logger.LogWarning(ex, "Rate limiter unavailable for {Key}; allowing the request (is DB script 123 applied?).", key);
             return (true, TimeSpan.Zero);
         }
 

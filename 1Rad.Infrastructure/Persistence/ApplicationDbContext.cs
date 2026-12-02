@@ -79,6 +79,7 @@ public class ApplicationDbContext : DbContext, IApplicationDbContext
     public DbSet<ApprovedReportCase> ApprovedReportCases => Set<ApprovedReportCase>();
     public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
     public DbSet<StudyAnnotation> StudyAnnotations => Set<StudyAnnotation>();
+    public DbSet<StudyShare> StudyShares => Set<StudyShare>();
     public DbSet<JobRun> JobRuns => Set<JobRun>();
     public DbSet<IntegrationClient> IntegrationClients => Set<IntegrationClient>();
     public DbSet<DayClose> DayCloses => Set<DayClose>();
@@ -131,6 +132,20 @@ public class ApplicationDbContext : DbContext, IApplicationDbContext
             entity.Property(e => e.StudyKey).IsRequired().HasMaxLength(80);
             entity.Property(e => e.AnnotationsJson).IsRequired();
             entity.HasIndex(e => new { e.HospitalId, e.StudyKey }).IsUnique();
+        });
+
+        // dbo.StudyShares (DB script 123) — stored share links for a study.
+        modelBuilder.Entity<StudyShare>(entity =>
+        {
+            entity.ToTable("StudyShares", "dbo");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.TokenHash).IsRequired().HasMaxLength(64);
+            entity.Property(e => e.Purpose).IsRequired().HasMaxLength(20);
+            entity.Property(e => e.RecipientName).HasMaxLength(120);
+            entity.Property(e => e.RecipientMobile).HasMaxLength(20);
+            entity.Property(e => e.PinHash).HasMaxLength(64);
+            entity.HasIndex(e => e.TokenHash).IsUnique();
+            entity.HasIndex(e => new { e.HospitalId, e.ImagingStudyId });
         });
 
         // dbo.AuditLogs (DB script 97) — see AuditTrail.
