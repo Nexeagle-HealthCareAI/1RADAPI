@@ -676,7 +676,7 @@ public class DicomExtractionService : IDicomExtractionService
             asset.StorageBytes = originalBlobBytes + totalUploadedBytes;
 
             if (study != null)
-                await RefineStudyFromDicomAsync(study, parsedSlices[0], cancellationToken);
+                await RefineStudyFromDicomAsync(study, parsedSlices[0], cancellationToken, PictureModality(parsedSlices));
 
             // Durable commit of the slice index + Extracted status BEFORE any
             // source deletion — so a crash can never leave a study with neither a
@@ -766,6 +766,19 @@ public class DicomExtractionService : IDicomExtractionService
         }
     }
 
+    // File types that are notes or saved screens, not pictures of the patient.
+    private static readonly HashSet<string> NonPictureModalities =
+        new(StringComparer.OrdinalIgnoreCase) { "SR", "PR", "KO", "OT", "SC", "DOC", "SEG", "REG" };
+
+    /// <summary>The commonest scan type among the real pictures; null when there are none.</summary>
+    private static string? PictureModality(IEnumerable<ParsedSlice> slices) =>
+        slices.Select(x => (x.Modality ?? string.Empty).Trim().ToUpperInvariant())
+              .Where(m => m.Length > 0 && !NonPictureModalities.Contains(m))
+              .GroupBy(m => m)
+              .OrderByDescending(g => g.Count())
+              .Select(g => g.Key)
+              .FirstOrDefault();
+
     /// <summary>
     /// Refine the ImagingStudy aggregate with the REAL DICOM tags once
     /// extraction has parsed the pixels (until now the row only carried what
@@ -776,7 +789,7 @@ public class DicomExtractionService : IDicomExtractionService
     /// Phase 2 Upload Center's job, and a null UID only means "no dedup",
     /// never a broken viewer.
     /// </summary>
-    private async Task RefineStudyFromDicomAsync(ImagingStudy study, ParsedSlice first, CancellationToken ct)
+    private async Task RefineStudyFromDicomAsync(ImagingStudy study, ParsedSlice first, CancellationToken ct, string? pictureModality = null)
     {
         if (!string.IsNullOrEmpty(first.StudyUid) && string.IsNullOrEmpty(study.StudyInstanceUID))
         {
@@ -794,7 +807,11 @@ public class DicomExtractionService : IDicomExtractionService
 
         if (!string.IsNullOrEmpty(first.StudyDescription)) study.StudyDescription = Truncate(first.StudyDescription, 255);
         if (!string.IsNullOrEmpty(first.AccessionNumber))  study.AccessionNumber  = Truncate(first.AccessionNumber, 64);
-        if (!string.IsNullOrEmpty(first.Modality))         study.Modality         = Truncate(first.Modality, 32);
+        // The scan type is the commonest type among the study's pictures. The first
+        // file read can be a dose note or a saved screen (SR, PR, KO, OT …), and a
+        // CT that opens with one of those used to be listed as "SR".
+        var studyModality = !string.IsNullOrEmpty(pictureModality) ? pictureModality : first.Modality;
+        if (!string.IsNullOrEmpty(studyModality))          study.Modality         = Truncate(studyModality, 32);
         // The DICOM StudyDate tag (0008,0020) is authoritative for when the study
         // was acquired — backfill it when the registration request didn't supply
         // one (PACS-only uploads usually don't), so the studies list/sort isn't
