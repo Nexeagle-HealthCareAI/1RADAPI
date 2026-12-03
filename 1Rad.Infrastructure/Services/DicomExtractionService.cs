@@ -370,6 +370,11 @@ public class DicomExtractionService : IDicomExtractionService
             {
                 study.Status   = ImagingStudyStatus.Ready;
                 study.ReadyAt ??= DateTime.UtcNow;
+                // The pictures cannot be re-read (the ZIP is gone), but their stored
+                // rows still say what kind each is. Use them to correct a scan type
+                // that was taken from a note or saved screen (a CT listed as "SR").
+                var storedModality = PictureModality(prior.Select(p => p.Modality));
+                if (!string.IsNullOrEmpty(storedModality)) study.Modality = Truncate(storedModality, 32);
             }
             await _db.SaveChangesAsync(cancellationToken);
             return prior.Count;
@@ -772,7 +777,10 @@ public class DicomExtractionService : IDicomExtractionService
 
     /// <summary>The commonest scan type among the real pictures; null when there are none.</summary>
     private static string? PictureModality(IEnumerable<ParsedSlice> slices) =>
-        slices.Select(x => (x.Modality ?? string.Empty).Trim().ToUpperInvariant())
+        PictureModality(slices.Select(x => x.Modality));
+
+    private static string? PictureModality(IEnumerable<string?> modalities) =>
+        modalities.Select(x => (x ?? string.Empty).Trim().ToUpperInvariant())
               .Where(m => m.Length > 0 && !NonPictureModalities.Contains(m))
               .GroupBy(m => m)
               .OrderByDescending(g => g.Count())
