@@ -1068,6 +1068,11 @@ namespace _1RadAPI.Controllers
                     AppointmentId = study.AppointmentId,
                     ImagingStudyId = study.AppointmentId == null ? (Guid?)study.Id : null,
                     AppointmentServiceId = study.AppointmentId == null ? null : serviceId,
+                    // The report table needs a doctor on every row. Until the outside doctor signs
+                    // (their name is kept in SignerName), the staff member who asked for the report
+                    // stands as the responsible person at the centre. Without this the first save
+                    // of a study that had no draft yet was refused by the database.
+                    DoctorId = share.CreatedByUserId,
                     ReportingMode = "Narrative Editor",
                     CreatedAt = DateTime.UtcNow,
                 };
