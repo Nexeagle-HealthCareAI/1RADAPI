@@ -31,6 +31,9 @@ namespace _1Rad.Domain.Entities
         public bool ShowQr { get; set; } = true;
         // LETTERHEAD only: give PDF / WhatsApp copies the standard header.
         public bool PdfStandardHeader { get; set; } = true;
+        // Pictures kept for a report (schema 125): print them, and two or three across.
+        public bool ShowReportPictures { get; set; } = true;
+        public int ReportPicturesAcross { get; set; } = 2;
         public DateTime CreatedAt { get; set; }
         public DateTime UpdatedAt { get; set; }
 

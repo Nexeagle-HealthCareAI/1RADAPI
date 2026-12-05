@@ -112,6 +112,8 @@ namespace _1RadAPI.Controllers
                         protocol.ShowRegistration,
                         protocol.ShowQr,
                         protocol.PdfStandardHeader,
+                        protocol.ShowReportPictures,
+                        protocol.ReportPicturesAcross,
                         protocol.UpdatedAt,
                         centre,
                     }
@@ -251,6 +253,8 @@ namespace _1RadAPI.Controllers
                         ShowRegistration = request.ShowRegistration ?? true,
                         ShowQr = request.ShowQr ?? true,
                         PdfStandardHeader = request.PdfStandardHeader ?? true,
+                        ShowReportPictures = request.ShowReportPictures ?? true,
+                        ReportPicturesAcross = request.ReportPicturesAcross == 3 ? 3 : 2,
                         CreatedAt = DateTime.UtcNow,
                         UpdatedAt = DateTime.UtcNow
                     };
@@ -276,6 +280,8 @@ namespace _1RadAPI.Controllers
                     if (request.ShowRegistration.HasValue) protocol.ShowRegistration = request.ShowRegistration.Value;
                     if (request.ShowQr.HasValue) protocol.ShowQr = request.ShowQr.Value;
                     if (request.PdfStandardHeader.HasValue) protocol.PdfStandardHeader = request.PdfStandardHeader.Value;
+                    if (request.ShowReportPictures.HasValue) protocol.ShowReportPictures = request.ShowReportPictures.Value;
+                    if (request.ReportPicturesAcross.HasValue) protocol.ReportPicturesAcross = request.ReportPicturesAcross.Value == 3 ? 3 : 2;
                     protocol.UpdatedAt = DateTime.UtcNow;
                 }
 
@@ -317,5 +323,7 @@ namespace _1RadAPI.Controllers
         public bool? ShowRegistration { get; set; }
         public bool? ShowQr { get; set; }
         public bool? PdfStandardHeader { get; set; }
+        public bool? ShowReportPictures { get; set; }
+        public int? ReportPicturesAcross { get; set; }
     }
 }

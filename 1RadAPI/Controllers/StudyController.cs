@@ -1241,6 +1241,7 @@ namespace _1RadAPI.Controllers
             string? history = null;
             string? referredBy = null;
             string? centreName = null;
+            List<object> reportPictures = new();
             if (share != null)
             {
                 centreName = await _context.Hospitals
@@ -1276,6 +1277,19 @@ namespace _1RadAPI.Controllers
                             status = report.Status,
                         };
                     }
+                }
+
+                // The pictures printed in that signed report, with their captions and marks.
+                // Only alongside the report, and never on a report-only link.
+                if (reportDto != null && share.IncludePictures)
+                {
+                    var kept = await ReportPicturesForStudy(study)
+                        .AsNoTracking()
+                        .OrderBy(k => k.SortOrder).ThenBy(k => k.CreatedAt)
+                        .Take(6)
+                        .Select(k => new { k.Id, k.Note, k.MarksJson, k.PartKey })
+                        .ToListAsync(cancellationToken);
+                    reportPictures = kept.Select(k => (object)new { id = k.Id, caption = k.Note, marksJson = k.MarksJson, partKey = k.PartKey }).ToList();
                 }
 
                 if (study.AppointmentId != null && (share.IncludeHistory || share.Purpose == StudySharePurpose.Referrer))
@@ -1331,8 +1345,69 @@ namespace _1RadAPI.Controllers
                     referredBy,
                     history,
                     report = reportDto,
+                    reportPictures,
                 },
             });
+        }
+
+        /// <summary>The pictures marked to print in the report of this study (its own, or its visit's).</summary>
+        private IQueryable<ReportKeyImage> ReportPicturesForStudy(ImagingStudy study) =>
+            _context.ReportKeyImages
+                .IgnoreQueryFilters()
+                .Where(k => k.HospitalId == study.HospitalId && k.InReport
+                         && (k.ImagingStudyId == study.Id
+                             || (study.AppointmentId != null && k.AppointmentId == study.AppointmentId
+                                 && (study.AppointmentServiceId == null || k.AppointmentServiceId == study.AppointmentServiceId))));
+
+        /// <summary>
+        /// One picture of the shared report, as a JPEG. Same rules as the shared
+        /// page itself: a live stored link (with its code when it has one) that
+        /// includes pictures, and only a picture printed in that study's report.
+        /// </summary>
+        [HttpGet("shared/{token}/report-pictures/{id:guid}")]
+        [Microsoft.AspNetCore.Authorization.AllowAnonymous]
+        public async Task<IActionResult> GetSharedReportPicture(string token, Guid id, [FromQuery] int size = 1200, CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrEmpty(token) || !token.StartsWith(StoredSharePrefix, StringComparison.Ordinal))
+                return NotFound(new { success = false, code = "SHARE_INVALID", error = "This share link is not valid." });
+            var (share, shareError) = await ResolveStoredShareAsync(token, cancellationToken);
+            if (shareError != null) return shareError;
+            if (!share!.IncludePictures)
+                return NotFound(new { success = false, error = "This link does not include pictures." });
+            var study = await _context.ImagingStudies.IgnoreQueryFilters().AsNoTracking()
+                .FirstOrDefaultAsync(st => st.Id == share.ImagingStudyId, cancellationToken);
+            if (study == null)
+                return NotFound(new { success = false, code = "SHARE_INVALID", error = "The shared study no longer exists." });
+
+            var key = await ReportPicturesForStudy(study).AsNoTracking().FirstOrDefaultAsync(k => k.Id == id, cancellationToken);
+            if (key == null) return NotFound(new { success = false, error = "Picture not found." });
+
+            // The same picture can be stored more than once; start with the copy it was kept from.
+            var copies = await _context.StudySliceIndexes.IgnoreQueryFilters().AsNoTracking()
+                .Where(s => s.HospitalId == study.HospitalId && s.SopInstanceUID == key.SopInstanceUid)
+                .OrderByDescending(s => s.ExtractedAt)
+                .Select(s => new { s.AssetId, s.BlobUrl })
+                .Take(6)
+                .ToListAsync(cancellationToken);
+            var urls = copies
+                .OrderByDescending(c => key.StudyAssetId != null && c.AssetId == key.StudyAssetId)
+                .Select(c => c.BlobUrl)
+                .Where(u => !string.IsNullOrWhiteSpace(u))
+                .Distinct()
+                .ToList();
+            var renderer = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions
+                .GetRequiredService<IReportPictureRenderer>(HttpContext.RequestServices);
+            var maxDim = Math.Clamp(size, 200, 2000);
+            foreach (var url in urls)
+            {
+                var jpeg = await renderer.RenderAsync(url, key.FrameIndex ?? 0, maxDim, key.WindowCenter, key.WindowWidth, cancellationToken);
+                if (jpeg != null)
+                {
+                    Response.Headers.CacheControl = "private, max-age=300";
+                    return File(jpeg, "image/jpeg");
+                }
+            }
+            return NotFound(new { success = false, error = "The picture could not be read." });
         }
 
         /// <summary>
