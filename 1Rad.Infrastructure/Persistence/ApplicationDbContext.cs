@@ -198,6 +198,7 @@ public class ApplicationDbContext : DbContext, IApplicationDbContext
             entity.Property(e => e.SeriesInstanceUid).HasMaxLength(64);
             entity.Property(e => e.SopInstanceUid).IsRequired().HasMaxLength(64);
             entity.Property(e => e.Note).HasMaxLength(200);
+            entity.Property(e => e.PartKey).HasMaxLength(80);
             entity.HasIndex(e => new { e.AppointmentId, e.AppointmentServiceId });
             entity.HasIndex(e => e.ImagingStudyId);
         });

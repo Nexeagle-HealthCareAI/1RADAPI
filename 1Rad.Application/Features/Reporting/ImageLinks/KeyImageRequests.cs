@@ -16,7 +16,8 @@ public record ReportOwner(Guid? AppointmentId, Guid? AppointmentServiceId, Guid?
         : q.Where(k => k.AppointmentId == AppointmentId && k.AppointmentServiceId == AppointmentServiceId);
 }
 
-public record KeyImageDto(Guid Id, Guid? StudyAssetId, string? SeriesInstanceUid, string SopInstanceUid, int? FrameIndex, int? SliceIndex, string? Note, DateTime CreatedAt);
+public record KeyImageDto(Guid Id, Guid? StudyAssetId, string? SeriesInstanceUid, string SopInstanceUid, int? FrameIndex, int? SliceIndex, string? Note, DateTime CreatedAt,
+    string? MarksJson = null, double? WindowCenter = null, double? WindowWidth = null, string? PartKey = null, bool InReport = false, int SortOrder = 0);
 
 public record GetKeyImagesQuery(ReportOwner Owner) : IRequest<IReadOnlyList<KeyImageDto>>;
 
@@ -29,14 +30,16 @@ public class GetKeyImagesQueryHandler : IRequestHandler<GetKeyImagesQuery, IRead
     {
         if (!q.Owner.IsStudy && !q.Owner.IsVisit) return Array.Empty<KeyImageDto>();
         return await q.Owner.Filter(_db.ReportKeyImages.AsNoTracking())
-            .OrderBy(k => k.CreatedAt)
-            .Select(k => new KeyImageDto(k.Id, k.StudyAssetId, k.SeriesInstanceUid, k.SopInstanceUid, k.FrameIndex, k.SliceIndex, k.Note, k.CreatedAt))
+            .OrderBy(k => k.SortOrder).ThenBy(k => k.CreatedAt)
+            .Select(k => new KeyImageDto(k.Id, k.StudyAssetId, k.SeriesInstanceUid, k.SopInstanceUid, k.FrameIndex, k.SliceIndex, k.Note, k.CreatedAt,
+                k.MarksJson, k.WindowCenter, k.WindowWidth, k.PartKey, k.InReport, k.SortOrder))
             .ToListAsync(ct);
     }
 }
 
 /// <summary>Mark an image as key (idempotent per instance + frame). At most 24 per report.</summary>
-public record AddKeyImageCommand(ReportOwner Owner, Guid? StudyAssetId, string? SeriesInstanceUid, string SopInstanceUid, int? FrameIndex, int? SliceIndex, string? Note) : IRequest<KeyImageDto>;
+public record AddKeyImageCommand(ReportOwner Owner, Guid? StudyAssetId, string? SeriesInstanceUid, string SopInstanceUid, int? FrameIndex, int? SliceIndex, string? Note,
+    bool InReport = false, string? PartKey = null, double? WindowCenter = null, double? WindowWidth = null) : IRequest<KeyImageDto>;
 
 public class AddKeyImageCommandHandler : IRequestHandler<AddKeyImageCommand, KeyImageDto>
 {
@@ -76,6 +79,12 @@ public class AddKeyImageCommandHandler : IRequestHandler<AddKeyImageCommand, Key
             FrameIndex = c.FrameIndex,
             SliceIndex = c.SliceIndex,
             Note = Trim(c.Note, 200),
+            InReport = c.InReport,
+            PartKey = Trim(c.PartKey, 80),
+            WindowCenter = c.WindowCenter,
+            WindowWidth = c.WindowWidth is double w && w > 0 ? w : null,
+            // New pictures go last in the print order.
+            SortOrder = await c.Owner.Filter(_db.ReportKeyImages).CountAsync(ct),
             CreatedByUserId = uc.UserId == Guid.Empty ? null : uc.UserId,
         };
         _db.ReportKeyImages.Add(row);
@@ -99,11 +108,111 @@ public class AddKeyImageCommandHandler : IRequestHandler<AddKeyImageCommand, Key
             throw new ArgumentException("That study is not on this visit.");
     }
 
-    private static string? Trim(string? s, int max) =>
+    internal static string? Trim(string? s, int max) =>
         string.IsNullOrWhiteSpace(s) ? null : (s.Trim().Length > max ? s.Trim()[..max] : s.Trim());
 
     internal static KeyImageDto Dto(ReportKeyImage k) =>
-        new(k.Id, k.StudyAssetId, k.SeriesInstanceUid, k.SopInstanceUid, k.FrameIndex, k.SliceIndex, k.Note, k.CreatedAt);
+        new(k.Id, k.StudyAssetId, k.SeriesInstanceUid, k.SopInstanceUid, k.FrameIndex, k.SliceIndex, k.Note, k.CreatedAt,
+            k.MarksJson, k.WindowCenter, k.WindowWidth, k.PartKey, k.InReport, k.SortOrder);
+}
+
+/// <summary>Is the report these pictures belong to already signed? Its pictures are then locked.</summary>
+internal static class KeyImageLock
+{
+    public static Task<bool> IsSignedAsync(IApplicationDbContext db, ReportKeyImage k, CancellationToken ct) =>
+        k.ImagingStudyId is Guid study
+            ? db.DiagnosticReports.AsNoTracking().AnyAsync(r => r.ImagingStudyId == study && r.IsFinalized, ct)
+            : db.DiagnosticReports.AsNoTracking().AnyAsync(r => r.AppointmentId == k.AppointmentId
+                && r.AppointmentServiceId == k.AppointmentServiceId && r.IsFinalized, ct);
+}
+
+/// <summary>
+/// Change a kept picture: its caption, the marks drawn on it, the part it belongs to, whether it
+/// prints and in what order, and its brightness. A value left null is not changed; an empty caption,
+/// part or marks text clears it. Refused once the report is signed.
+/// </summary>
+public record UpdateKeyImageCommand(Guid Id, string? Note, string? MarksJson, string? PartKey, bool? InReport, int? SortOrder,
+    double? WindowCenter, double? WindowWidth) : IRequest<KeyImageDto?>;
+
+public class UpdateKeyImageCommandHandler : IRequestHandler<UpdateKeyImageCommand, KeyImageDto?>
+{
+    public const int MaxMarksLength = 8000;
+    public const int MaxInReport = 6;
+    private readonly IApplicationDbContext _db;
+    public UpdateKeyImageCommandHandler(IApplicationDbContext db) => _db = db;
+
+    public async Task<KeyImageDto?> Handle(UpdateKeyImageCommand c, CancellationToken ct)
+    {
+        var row = await _db.ReportKeyImages.FirstOrDefaultAsync(k => k.Id == c.Id, ct);
+        if (row == null) return null;
+        if (await KeyImageLock.IsSignedAsync(_db, row, ct))
+            throw new InvalidOperationException("This report is signed, so its pictures can no longer be changed.");
+
+        if (c.Note != null) row.Note = AddKeyImageCommandHandler.Trim(c.Note, 200);
+        if (c.PartKey != null) row.PartKey = AddKeyImageCommandHandler.Trim(c.PartKey, 80);
+        if (c.MarksJson != null)
+        {
+            var marks = c.MarksJson.Trim();
+            if (marks.Length == 0) row.MarksJson = null;
+            else
+            {
+                if (marks.Length > MaxMarksLength) throw new ArgumentException("There are too many marks on this picture.");
+                try
+                {
+                    using var doc = System.Text.Json.JsonDocument.Parse(marks);
+                    if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Array)
+                        throw new ArgumentException("The marks must be a list.");
+                }
+                catch (System.Text.Json.JsonException) { throw new ArgumentException("The marks could not be read."); }
+                row.MarksJson = marks;
+            }
+        }
+        if (c.InReport is bool inReport && inReport != row.InReport)
+        {
+            if (inReport)
+            {
+                var owner = new ReportOwner(row.AppointmentId, row.AppointmentServiceId, row.ImagingStudyId);
+                if (await owner.Filter(_db.ReportKeyImages).CountAsync(k => k.InReport, ct) >= MaxInReport)
+                    throw new ArgumentException($"A report can print up to {MaxInReport} pictures.");
+            }
+            row.InReport = inReport;
+        }
+        if (c.SortOrder is int order) row.SortOrder = Math.Clamp(order, 0, 999);
+        if (c.WindowCenter is double wc && c.WindowWidth is double ww && ww > 0)
+        {
+            row.WindowCenter = wc;
+            row.WindowWidth = ww;
+        }
+        await _db.SaveChangesAsync(ct);
+        return AddKeyImageCommandHandler.Dto(row);
+    }
+}
+
+/// <summary>The kept picture as a JPEG, for the report on screen and on paper. Null when it cannot be found or read.</summary>
+public record GetKeyImagePictureQuery(Guid Id, int MaxDim = 1200) : IRequest<byte[]?>;
+
+public class GetKeyImagePictureQueryHandler : IRequestHandler<GetKeyImagePictureQuery, byte[]?>
+{
+    private readonly IApplicationDbContext _db;
+    private readonly IReportPictureRenderer _renderer;
+    public GetKeyImagePictureQueryHandler(IApplicationDbContext db, IReportPictureRenderer renderer)
+    {
+        _db = db;
+        _renderer = renderer;
+    }
+
+    public async Task<byte[]?> Handle(GetKeyImagePictureQuery q, CancellationToken ct)
+    {
+        var key = await _db.ReportKeyImages.AsNoTracking().FirstOrDefaultAsync(k => k.Id == q.Id, ct);
+        if (key == null) return null;
+        var blobUrl = await _db.StudySliceIndexes.AsNoTracking()
+            .Where(s => s.SopInstanceUID == key.SopInstanceUid)
+            .Select(s => s.BlobUrl)
+            .FirstOrDefaultAsync(ct);
+        if (string.IsNullOrWhiteSpace(blobUrl)) return null;
+        var maxDim = Math.Clamp(q.MaxDim, 200, 2000);
+        return await _renderer.RenderAsync(blobUrl, key.FrameIndex ?? 0, maxDim, key.WindowCenter, key.WindowWidth, ct);
+    }
 }
 
 public record RemoveKeyImageCommand(Guid Id) : IRequest<bool>;
@@ -117,6 +226,9 @@ public class RemoveKeyImageCommandHandler : IRequestHandler<RemoveKeyImageComman
     {
         var row = await _db.ReportKeyImages.FirstOrDefaultAsync(k => k.Id == c.Id, ct);
         if (row == null) return false;
+        // A picture printed in a signed report stays with it.
+        if (row.InReport && await KeyImageLock.IsSignedAsync(_db, row, ct))
+            throw new InvalidOperationException("This picture is printed in a signed report, so it cannot be removed.");
         _db.ReportKeyImages.Remove(row);
         await _db.SaveChangesAsync(ct);
         return true;

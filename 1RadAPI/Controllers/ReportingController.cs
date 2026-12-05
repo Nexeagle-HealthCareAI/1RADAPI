@@ -72,7 +72,10 @@ namespace _1RadAPI.Controllers
 
         // ── Key images and AI drafting from images ─────────────────────────
         public record KeyImageBody(Guid? AppointmentId, Guid? AppointmentServiceId, Guid? ImagingStudyId,
-            Guid? StudyAssetId, string? SeriesInstanceUid, string? SopInstanceUid, int? FrameIndex, int? SliceIndex, string? Note);
+            Guid? StudyAssetId, string? SeriesInstanceUid, string? SopInstanceUid, int? FrameIndex, int? SliceIndex, string? Note,
+            bool? InReport = null, string? PartKey = null, double? WindowCenter = null, double? WindowWidth = null);
+        public record KeyImagePatchBody(string? Note, string? MarksJson, string? PartKey, bool? InReport, int? SortOrder,
+            double? WindowCenter, double? WindowWidth);
         public record ReportOwnerBody(Guid? AppointmentId, Guid? AppointmentServiceId, Guid? ImagingStudyId);
 
         [HttpGet("key-images")]
@@ -86,7 +89,8 @@ namespace _1RadAPI.Controllers
             try
             {
                 var dto = await _mediator.Send(new AddKeyImageCommand(new ReportOwner(b.AppointmentId, b.AppointmentServiceId, b.ImagingStudyId),
-                    b.StudyAssetId, b.SeriesInstanceUid, b.SopInstanceUid ?? string.Empty, b.FrameIndex, b.SliceIndex, b.Note), ct);
+                    b.StudyAssetId, b.SeriesInstanceUid, b.SopInstanceUid ?? string.Empty, b.FrameIndex, b.SliceIndex, b.Note,
+                    b.InReport ?? false, b.PartKey, b.WindowCenter, b.WindowWidth), ct);
                 return Ok(new { success = true, data = dto });
             }
             catch (ArgumentException ex) { return BadRequest(new { success = false, error = ex.Message }); }
@@ -96,9 +100,39 @@ namespace _1RadAPI.Controllers
         [HttpDelete("key-images/{id:guid}")]
         [Authorize(Roles = RoleConstants.AdminDoctor + "," + RoleConstants.Doctor + "," + RoleConstants.Technician)]
         public async Task<IActionResult> RemoveKeyImage(Guid id, CancellationToken ct)
-            => await _mediator.Send(new RemoveKeyImageCommand(id), ct)
-                ? Ok(new { success = true })
-                : NotFound(new { success = false, error = "Key image not found." });
+        {
+            try
+            {
+                return await _mediator.Send(new RemoveKeyImageCommand(id), ct)
+                    ? Ok(new { success = true })
+                    : NotFound(new { success = false, error = "Key image not found." });
+            }
+            catch (InvalidOperationException ex) { return Conflict(new { success = false, error = ex.Message }); }
+        }
+
+        /// <summary>Change a kept picture's caption, marks, part, print switch, order or brightness. Refused once the report is signed.</summary>
+        [HttpPatch("key-images/{id:guid}")]
+        [Authorize(Roles = RoleConstants.AdminDoctor + "," + RoleConstants.Doctor + "," + RoleConstants.Technician)]
+        public async Task<IActionResult> UpdateKeyImage(Guid id, [FromBody] KeyImagePatchBody b, CancellationToken ct)
+        {
+            try
+            {
+                var dto = await _mediator.Send(new UpdateKeyImageCommand(id, b.Note, b.MarksJson, b.PartKey, b.InReport, b.SortOrder, b.WindowCenter, b.WindowWidth), ct);
+                return dto == null ? NotFound(new { success = false, error = "Key image not found." }) : Ok(new { success = true, data = dto });
+            }
+            catch (ArgumentException ex) { return BadRequest(new { success = false, error = ex.Message }); }
+            catch (InvalidOperationException ex) { return Conflict(new { success = false, error = ex.Message }); }
+        }
+
+        /// <summary>The kept picture as a JPEG, for the report on screen and on paper.</summary>
+        [HttpGet("key-images/{id:guid}/picture")]
+        public async Task<IActionResult> GetKeyImagePicture(Guid id, [FromQuery] int size = 1200, CancellationToken ct = default)
+        {
+            var jpeg = await _mediator.Send(new GetKeyImagePictureQuery(id, size), ct);
+            if (jpeg == null) return NotFound(new { success = false, error = "The picture could not be read." });
+            Response.Headers.CacheControl = "private, max-age=300";
+            return File(jpeg, "image/jpeg");
+        }
 
         /// <summary>Draft findings + impression from the key images. Draft only — the doctor reviews, edits and signs.</summary>
         [HttpPost("vision-draft")]

@@ -139,6 +139,80 @@ public class ReportImageLinkTests : BaseHandlerTest
         kept.Modality.Should().Be("USG");
     }
 
+    [Fact]
+    public async Task A_kept_picture_takes_a_caption_marks_and_a_place_in_the_report()
+    {
+        var (visit, svc) = await VisitWithSliceAsync();
+        var kept = await new AddKeyImageCommandHandler(Context).Handle(
+            new AddKeyImageCommand(Owner(visit, svc), null, null, "1.2.3.4.5", null, 4, null, InReport: true, PartKey: "gall-bladder"), CancellationToken.None);
+        kept.InReport.Should().BeTrue();
+        kept.PartKey.Should().Be("gall-bladder");
+
+        var update = new UpdateKeyImageCommandHandler(Context);
+        var changed = await update.Handle(new UpdateKeyImageCommand(kept.Id, "Gall bladder: calculus 12 mm",
+            "[{\"t\":\"arrow\",\"x1\":0.2,\"y1\":0.3,\"x2\":0.4,\"y2\":0.5}]", null, null, 2, 40, 400), CancellationToken.None);
+
+        changed!.Note.Should().Be("Gall bladder: calculus 12 mm");
+        changed.MarksJson.Should().Contain("arrow");
+        changed.PartKey.Should().Be("gall-bladder");   // left alone when not sent
+        changed.SortOrder.Should().Be(2);
+        changed.WindowWidth.Should().Be(400);
+
+        Func<Task> bad = () => update.Handle(new UpdateKeyImageCommand(kept.Id, null, "{not a list}", null, null, null, null, null), CancellationToken.None);
+        await bad.Should().ThrowAsync<ArgumentException>();
+
+        var cleared = await update.Handle(new UpdateKeyImageCommand(kept.Id, null, "", null, false, null, null, null), CancellationToken.None);
+        cleared!.MarksJson.Should().BeNull();
+        cleared.InReport.Should().BeFalse();
+        cleared.Note.Should().Be("Gall bladder: calculus 12 mm");
+    }
+
+    [Fact]
+    public async Task Pictures_of_a_signed_report_are_locked()
+    {
+        var (visit, svc) = await VisitWithSliceAsync();
+        var kept = await new AddKeyImageCommandHandler(Context).Handle(
+            new AddKeyImageCommand(Owner(visit, svc), null, null, "1.2.3.4.5", null, 4, "Liver", InReport: true), CancellationToken.None);
+        await FinalReportAsync(visit, svc);
+
+        Func<Task> change = () => new UpdateKeyImageCommandHandler(Context).Handle(new UpdateKeyImageCommand(kept.Id, "Changed", null, null, null, null, null, null), CancellationToken.None);
+        await change.Should().ThrowAsync<InvalidOperationException>();
+        Func<Task> remove = () => new RemoveKeyImageCommandHandler(Context).Handle(new RemoveKeyImageCommand(kept.Id), CancellationToken.None);
+        await remove.Should().ThrowAsync<InvalidOperationException>();
+        Context.ReportKeyImages.Single().Note.Should().Be("Liver");
+    }
+
+    [Fact]
+    public async Task The_picture_is_rendered_from_the_stored_file_with_the_chosen_brightness()
+    {
+        var (visit, svc) = await VisitWithSliceAsync();
+        var kept = await new AddKeyImageCommandHandler(Context).Handle(
+            new AddKeyImageCommand(Owner(visit, svc), null, null, "1.2.3.4.5", null, 4, null, InReport: true, WindowCenter: -600, WindowWidth: 1500), CancellationToken.None);
+        var pictures = new FakePictureRenderer();
+
+        var jpeg = await new GetKeyImagePictureQueryHandler(Context, pictures).Handle(new GetKeyImagePictureQuery(kept.Id, 5000), CancellationToken.None);
+
+        jpeg.Should().NotBeNull();
+        pictures.Url.Should().Be("https://blob/s.dcm");
+        pictures.MaxDim.Should().Be(2000);          // capped
+        pictures.WindowCenter.Should().Be(-600);
+        pictures.WindowWidth.Should().Be(1500);
+        (await new GetKeyImagePictureQueryHandler(Context, pictures).Handle(new GetKeyImagePictureQuery(Guid.NewGuid()), CancellationToken.None)).Should().BeNull();
+    }
+
+    private sealed class FakePictureRenderer : IReportPictureRenderer
+    {
+        public string? Url { get; private set; }
+        public int MaxDim { get; private set; }
+        public double? WindowCenter { get; private set; }
+        public double? WindowWidth { get; private set; }
+        public Task<byte[]?> RenderAsync(string dicomBlobUrl, int frameIndex, int maxDim, double? windowCenter, double? windowWidth, CancellationToken ct)
+        {
+            Url = dicomBlobUrl; MaxDim = maxDim; WindowCenter = windowCenter; WindowWidth = windowWidth;
+            return Task.FromResult<byte[]?>(new byte[] { 0xFF, 0xD8, 0xFF });
+        }
+    }
+
     private sealed class FakeRenderer : IKeyImageRenderer
     {
         public Task<RenderedKeyImage?> RenderAsync(string dicomBlobUrl, int maxDim, CancellationToken ct) =>

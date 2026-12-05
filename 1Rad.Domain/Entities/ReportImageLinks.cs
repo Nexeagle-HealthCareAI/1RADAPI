@@ -25,7 +25,21 @@ public class ReportKeyImage : BaseEntity, IHospitalContext
     public int? FrameIndex { get; set; }
     /// <summary>Position in the series as shown in the viewer (0-based).</summary>
     public int? SliceIndex { get; set; }
+    /// <summary>The caption printed under the picture.</summary>
     public string? Note { get; set; }
+
+    // ── Pictures in the report (schema 124) ────────────────────────────
+    /// <summary>Arrows, circles and measured lines drawn on the picture: a JSON array of
+    /// shapes with positions from 0 to 1 across and down. The picture is never altered.</summary>
+    public string? MarksJson { get; set; }
+    /// <summary>The brightness the doctor chose (null = the picture's own).</summary>
+    public double? WindowCenter { get; set; }
+    public double? WindowWidth { get; set; }
+    /// <summary>The part of the report the picture belongs to (e.g. "liver").</summary>
+    public string? PartKey { get; set; }
+    /// <summary>Print this picture in the report.</summary>
+    public bool InReport { get; set; }
+    public int SortOrder { get; set; }
 
     public Guid? CreatedByUserId { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
