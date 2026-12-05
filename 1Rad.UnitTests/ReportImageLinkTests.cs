@@ -200,14 +200,40 @@ public class ReportImageLinkTests : BaseHandlerTest
         (await new GetKeyImagePictureQueryHandler(Context, pictures).Handle(new GetKeyImagePictureQuery(Guid.NewGuid()), CancellationToken.None)).Should().BeNull();
     }
 
+    [Fact]
+    public async Task When_one_stored_copy_of_the_picture_is_gone_another_copy_is_used()
+    {
+        var (visit, svc) = await VisitWithSliceAsync();
+        // The same study uploaded a second time: same picture, another file.
+        var second = new StudyAsset { Id = Guid.NewGuid(), HospitalId = HospitalId, AppointmentId = visit.AppointmentId, BlobUrl = "https://blob/y.zip", FileName = "y.zip", FileType = "zip" };
+        Context.StudyAssets.Add(second);
+        Context.StudySliceIndexes.Add(new StudySliceIndex { AssetId = second.Id, AppointmentId = visit.AppointmentId, HospitalId = HospitalId, SeriesUID = "1.2.3", SopInstanceUID = "1.2.3.4.5", Modality = "US", BlobUrl = "https://blob/second.dcm", BlobPath = "second.dcm" });
+        await Context.SaveChangesAsync();
+        var kept = await new AddKeyImageCommandHandler(Context).Handle(
+            new AddKeyImageCommand(Owner(visit, svc), second.Id, null, "1.2.3.4.5", null, 4, null, InReport: true), CancellationToken.None);
+
+        var pictures = new FakePictureRenderer();
+        await new GetKeyImagePictureQueryHandler(Context, pictures).Handle(new GetKeyImagePictureQuery(kept.Id), CancellationToken.None);
+        pictures.Tried.First().Should().Be("https://blob/second.dcm");     // the copy the doctor was looking at comes first
+
+        var gone = new FakePictureRenderer { Missing = "https://blob/second.dcm" };
+        var jpeg = await new GetKeyImagePictureQueryHandler(Context, gone).Handle(new GetKeyImagePictureQuery(kept.Id), CancellationToken.None);
+        jpeg.Should().NotBeNull();
+        gone.Url.Should().Be("https://blob/s.dcm");
+    }
+
     private sealed class FakePictureRenderer : IReportPictureRenderer
     {
+        public string? Missing { get; set; }
+        public List<string> Tried { get; } = new();
         public string? Url { get; private set; }
         public int MaxDim { get; private set; }
         public double? WindowCenter { get; private set; }
         public double? WindowWidth { get; private set; }
         public Task<byte[]?> RenderAsync(string dicomBlobUrl, int frameIndex, int maxDim, double? windowCenter, double? windowWidth, CancellationToken ct)
         {
+            Tried.Add(dicomBlobUrl);
+            if (dicomBlobUrl == Missing) return Task.FromResult<byte[]?>(null);
             Url = dicomBlobUrl; MaxDim = maxDim; WindowCenter = windowCenter; WindowWidth = windowWidth;
             return Task.FromResult<byte[]?>(new byte[] { 0xFF, 0xD8, 0xFF });
         }

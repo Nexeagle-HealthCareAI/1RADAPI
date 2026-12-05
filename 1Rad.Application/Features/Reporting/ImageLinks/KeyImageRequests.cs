@@ -193,6 +193,7 @@ public record GetKeyImagePictureQuery(Guid Id, int MaxDim = 1200) : IRequest<byt
 
 public class GetKeyImagePictureQueryHandler : IRequestHandler<GetKeyImagePictureQuery, byte[]?>
 {
+    public const int MaxCopies = 6;
     private readonly IApplicationDbContext _db;
     private readonly IReportPictureRenderer _renderer;
     public GetKeyImagePictureQueryHandler(IApplicationDbContext db, IReportPictureRenderer renderer)
@@ -205,13 +206,27 @@ public class GetKeyImagePictureQueryHandler : IRequestHandler<GetKeyImagePicture
     {
         var key = await _db.ReportKeyImages.AsNoTracking().FirstOrDefaultAsync(k => k.Id == q.Id, ct);
         if (key == null) return null;
-        var blobUrl = await _db.StudySliceIndexes.AsNoTracking()
+        // The same picture can be stored more than once (a study uploaded twice), and an older
+        // copy's file may be gone. Start with the copy the doctor was looking at, then try the rest.
+        var copies = await _db.StudySliceIndexes.AsNoTracking()
             .Where(s => s.SopInstanceUID == key.SopInstanceUid)
-            .Select(s => s.BlobUrl)
-            .FirstOrDefaultAsync(ct);
-        if (string.IsNullOrWhiteSpace(blobUrl)) return null;
+            .OrderByDescending(s => s.ExtractedAt)
+            .Select(s => new { s.AssetId, s.BlobUrl })
+            .Take(MaxCopies)
+            .ToListAsync(ct);
+        var urls = copies
+            .OrderByDescending(c => key.StudyAssetId != null && c.AssetId == key.StudyAssetId)
+            .Select(c => c.BlobUrl)
+            .Where(u => !string.IsNullOrWhiteSpace(u))
+            .Distinct()
+            .ToList();
         var maxDim = Math.Clamp(q.MaxDim, 200, 2000);
-        return await _renderer.RenderAsync(blobUrl, key.FrameIndex ?? 0, maxDim, key.WindowCenter, key.WindowWidth, ct);
+        foreach (var url in urls)
+        {
+            var jpeg = await _renderer.RenderAsync(url, key.FrameIndex ?? 0, maxDim, key.WindowCenter, key.WindowWidth, ct);
+            if (jpeg != null) return jpeg;
+        }
+        return null;
     }
 }
 
