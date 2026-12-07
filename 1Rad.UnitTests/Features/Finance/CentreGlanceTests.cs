@@ -90,4 +90,23 @@ public class CentreGlanceTests : BaseHandlerTest
         g.Needs.ExpensesToPay.Should().Be(1);
         g.Needs.PartnersUnpaid.Should().Be(300);
     }
+
+    [Fact]
+    public async Task Today_agrees_with_the_cash_book_on_advances_and_expenses()
+    {
+        var a1 = Visit();
+        Bill(a1, 1080, 1080, ("USG", 1200));
+        Pay(1080, "CASH"); Pay(1000, "UPI");
+        // ₹420 of the cash handed over was kept as advance; ₹200 was paid out of the drawer.
+        Context.CreditTransactions.Add(new CreditTransaction { HospitalId = HospitalId, PatientId = Guid.NewGuid(), Type = "ADVANCE", Amount = 420, PaymentMethod = "CASH" });
+        Context.Expenses.Add(new Expense { HospitalId = HospitalId, Amount = 200, Status = "Paid", PaymentMode = "CASH", Description = "Gel", Category = "Other", PaidAt = DateTime.UtcNow });
+        await SaveChangesAsync();
+
+        var g = await new GetCentreGlanceQueryHandler(Context).Handle(new GetCentreGlanceQuery(), default);
+
+        g.Today.MoneyIn.Should().Be(2500, "an advance kept at the counter is money received");
+        g.Today.ByMode.Should().Contain(new GlanceMode("CASH", 1500));
+        g.Today.CashInDrawer.Should().Be(1300, "cash in 1,500 less 200 paid out, as the cash book shows");
+        g.Month.Now.MoneyIn.Should().Be(2500);
+    }
 }

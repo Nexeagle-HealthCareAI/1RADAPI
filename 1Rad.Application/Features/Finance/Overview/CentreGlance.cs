@@ -73,7 +73,10 @@ public class GetCentreGlanceQueryHandler : IRequestHandler<GetCentreGlanceQuery,
         var yIn = await MoneyInAsync(today.AddDays(-1), today.AddDays(-1), ct);
         var wIn = await MoneyInAsync(today.AddDays(-7), today.AddDays(-7), ct);
         var opening = await GetDayBookQueryHandler.OpeningFloatAsync(_db, H, today, ct);
-        var cashToday = todayIn.Where(x => x.Mode == "CASH").Sum(x => x.Amount);
+        // The drawer: cash received today less cash paid out today (expenses, partner payouts),
+        // exactly as the cash book's "should be in the drawer".
+        var cashToday = DayBookMoves.CashNet(await DayBookMoves.ListAsync(_db, H,
+            IstDateRange.ToUtcStart(today), IstDateRange.ToUtcEndInclusive(today), ct));
         var todayBills = LiveBills(today, today);
         var toCollectToday = await todayBills.SumAsync(i => (decimal?)(i.TotalAmount - i.PaidAmount > 0 ? i.TotalAmount - i.PaidAmount : 0), ct) ?? 0m;
         var tStart = IstDateRange.ToUtcStart(today);
@@ -132,16 +135,11 @@ public class GetCentreGlanceQueryHandler : IRequestHandler<GetCentreGlanceQuery,
     {
         var s = IstDateRange.ToUtcStart(from);
         var e = IstDateRange.ToUtcEndInclusive(to);
-        var rows = await _db.Payments.AsNoTracking()
-            .Where(p => p.HospitalId == H && p.CreatedAt >= s && p.CreatedAt <= e)
-            .GroupBy(p => p.PaymentMethod)
-            .Select(g => new { Mode = g.Key, Net = g.Sum(p => p.Amount) })
-            .ToListAsync(ct);
+        var moves = await DayBookMoves.ListAsync(_db, H, s, e, ct);
         var order = new[] { "CASH", "UPI", "CARD", "BANK", "OTHER" };
-        return rows.Select(r => new { Mode = DayBookModes.Normalise(r.Mode), r.Net })
-            .Where(r => r.Mode != null)
-            .GroupBy(r => r.Mode!)
-            .Select(g => new GlanceMode(g.Key, Math.Round(g.Sum(r => r.Net), 2)))
+        return moves.Where(DayBookMoves.IsMoneyIn)
+            .GroupBy(m => m.Mode)
+            .Select(g => new GlanceMode(g.Key, Math.Round(g.Sum(m => m.Amount), 2)))
             .OrderBy(x => Array.IndexOf(order, x.Mode))
             .ToList();
     }
@@ -175,9 +173,7 @@ public class GetCentreGlanceQueryHandler : IRequestHandler<GetCentreGlanceQuery,
     {
         var s = IstDateRange.ToUtcStart(from);
         var e = IstDateRange.ToUtcEndInclusive(to);
-        var pays = await _db.Payments.AsNoTracking()
-            .Where(p => p.HospitalId == H && p.CreatedAt >= s && p.CreatedAt <= e)
-            .Select(p => new { p.CreatedAt, p.Amount, p.PaymentMethod }).ToListAsync(ct);
+        var pays = (await DayBookMoves.ListAsync(_db, H, s, e, ct)).Where(DayBookMoves.IsMoneyIn).ToList();
         var cs = IstDateRange.ClockStart(from);
         var ce = IstDateRange.ClockEndInclusive(to);
         var visits = await _db.Appointments.AsNoTracking()
@@ -188,7 +184,7 @@ public class GetCentreGlanceQueryHandler : IRequestHandler<GetCentreGlanceQuery,
         {
             var day = d;
             list.Add(new GlanceDay(day,
-                Math.Round(pays.Where(p => IstDateRange.ToIst(p.CreatedAt).Date == day && DayBookModes.Normalise(p.PaymentMethod) != null).Sum(p => p.Amount), 2),
+                Math.Round(pays.Where(p => IstDateRange.ToIst(p.At).Date == day).Sum(p => p.Amount), 2),
                 visits.Count(v => v.Date == day)));
         }
         return list;

@@ -189,6 +189,73 @@ public class GetDayBookQueryHandler : IRequestHandler<GetDayBookQuery, DayBookDt
 }
 
 /// <summary>
+/// Every rupee that moved between two instants, counted the way the cash book counts it.
+/// Overview and Daily check read their "money in" and "cash in the drawer" from here, so
+/// they can never disagree with the cash book (Dec 2026: both used to count bill payments
+/// only, and so missed advances kept at the counter and expenses paid from the drawer).
+///
+/// Kind: PAYMENT (a refund is a negative payment), ADVANCE (taken +, given back −),
+/// EXPENSE (−), PAYOUT (−). Mode is CASH / UPI / CARD / BANK / OTHER; wallet moves are left out.
+/// </summary>
+public static class DayBookMoves
+{
+    public record Move(DateTime At, string Kind, string Mode, decimal Amount);
+
+    public static async Task<List<Move>> ListAsync(IApplicationDbContext db, Guid hospitalId, DateTime startUtc, DateTime endUtc, CancellationToken ct)
+    {
+        var moves = new List<Move>();
+
+        var payments = await db.Payments.AsNoTracking()
+            .Where(p => p.HospitalId == hospitalId && p.CreatedAt >= startUtc && p.CreatedAt <= endUtc)
+            .Select(p => new { p.CreatedAt, p.PaymentMethod, p.Amount })
+            .ToListAsync(ct);
+        foreach (var p in payments)
+        {
+            var mode = DayBookModes.Normalise(p.PaymentMethod);
+            if (mode != null) moves.Add(new Move(p.CreatedAt, "PAYMENT", mode, p.Amount));
+        }
+
+        var credits = await db.CreditTransactions.AsNoTracking()
+            .Where(c => c.HospitalId == hospitalId && c.DeletedAt == null && c.CreatedAt >= startUtc && c.CreatedAt <= endUtc
+                        && (c.Type == "ADVANCE" || c.Type == "REFUND"))
+            .Select(c => new { c.CreatedAt, c.Type, c.PaymentMethod, c.Amount })
+            .ToListAsync(ct);
+        foreach (var c in credits)
+        {
+            var mode = DayBookModes.Normalise(c.PaymentMethod);
+            if (mode != null) moves.Add(new Move(c.CreatedAt, "ADVANCE", mode, c.Type == "ADVANCE" ? c.Amount : -c.Amount));
+        }
+
+        var expenses = await db.Expenses.AsNoTracking()
+            .Where(e => e.HospitalId == hospitalId && e.DeletedAt == null && e.Status == "Paid"
+                        && (e.PaidAt ?? e.TransactionDate) >= startUtc && (e.PaidAt ?? e.TransactionDate) <= endUtc)
+            .Select(e => new { At = e.PaidAt ?? e.TransactionDate, e.PaymentMode, e.Amount })
+            .ToListAsync(ct);
+        foreach (var e in expenses)
+        {
+            if (e.Amount > 0) moves.Add(new Move(e.At, "EXPENSE", DayBookModes.Normalise(e.PaymentMode) ?? "OTHER", -e.Amount));
+        }
+
+        var payouts = await db.ReferralPayouts.AsNoTracking()
+            .Where(r => r.HospitalId == hospitalId && r.PaidAt >= startUtc && r.PaidAt <= endUtc)
+            .Select(r => new { r.PaidAt, r.Mode, r.Net })
+            .ToListAsync(ct);
+        foreach (var r in payouts)
+        {
+            if (r.Net > 0) moves.Add(new Move(r.PaidAt, "PAYOUT", DayBookModes.Normalise(r.Mode) ?? "OTHER", -r.Net));
+        }
+
+        return moves;
+    }
+
+    /// <summary>Money received: bill payments less refunds, and advances taken less advances given back.</summary>
+    public static bool IsMoneyIn(Move m) => m.Kind == "PAYMENT" || m.Kind == "ADVANCE";
+
+    /// <summary>What the day added to the cash drawer: cash received less cash paid out.</summary>
+    public static decimal CashNet(IEnumerable<Move> moves) => moves.Where(m => m.Mode == "CASH").Sum(m => m.Amount);
+}
+
+/// <summary>
 /// Money ▸ Cash book day strip: the last N days up to To, each with whether it was
 /// closed (and how far off the count was) and what moved.
 /// </summary>

@@ -145,6 +145,44 @@ public class UpdateAppointmentCommandHandler : IRequestHandler<UpdateAppointment
 
         bool dateChanged = appointment.DateTime.Date != request.DateTime.Date;
 
+        // ── Same test twice in one day (review A14). A fresh booking for a test the patient
+        //    already has that day is refused; moving an existing visit onto that day used
+        //    to slip through. Compared on the visit's tests as they stand before this edit.
+        if (dateChanged)
+        {
+            var moveDay = request.DateTime.Date;
+            var sameDay = await _context.Appointments
+                .Where(a => a.HospitalId == appointment.HospitalId
+                         && a.AppointmentId != appointment.AppointmentId
+                         && a.PatientId == appointment.PatientId
+                         && a.DeletedAt == null
+                         && a.Status != "CANCELLED"
+                         && a.DateTime.Date == moveDay)
+                .Select(a => new { a.AppointmentId, a.DisplayId })
+                .ToListAsync(cancellationToken);
+            if (sameDay.Count > 0)
+            {
+                var visitIds = sameDay.Select(a => a.AppointmentId).ToList();
+                visitIds.Add(appointment.AppointmentId);
+                var dayLines = await _context.AppointmentServices
+                    .Where(l => visitIds.Contains(l.AppointmentId) && l.DeletedAt == null && l.Status != "CANCELLED")
+                    .Select(l => new { l.AppointmentId, l.Modality, l.ServiceName })
+                    .ToListAsync(cancellationToken);
+                static string TestKey(string? modality, string? name) =>
+                    (modality ?? string.Empty).Trim().ToLowerInvariant() + "|" + (name ?? string.Empty).Trim().ToLowerInvariant();
+                var mine = dayLines.Where(l => l.AppointmentId == appointment.AppointmentId)
+                    .Select(l => TestKey(l.Modality, l.ServiceName)).ToHashSet();
+                var clash = dayLines.FirstOrDefault(l => l.AppointmentId != appointment.AppointmentId
+                                                      && mine.Contains(TestKey(l.Modality, l.ServiceName)));
+                if (clash != null)
+                {
+                    var other = sameDay.First(a => a.AppointmentId == clash.AppointmentId);
+                    throw new ConflictException(
+                        $"This patient already has a visit on {moveDay:d MMM yyyy} for the same test ({clash.ServiceName}). Reference: {other.DisplayId}. Please check before moving this visit.");
+                }
+            }
+        }
+
         // ── Closed visits (review A1, A12, R3) ───────────────────────────────
         // A cancelled visit keeps ArrivedAt, so an ordinary edit used to re-bill it
         // and revive the referrer's commission. A delivered visit is finished. Both

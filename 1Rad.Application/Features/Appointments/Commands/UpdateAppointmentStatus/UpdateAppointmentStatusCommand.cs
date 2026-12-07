@@ -151,12 +151,12 @@ public class UpdateAppointmentStatusCommandHandler : IRequestHandler<UpdateAppoi
             var hospitalId = appointment.HospitalId;
             var cancelNow = DateTime.UtcNow;
 
-            // 1. SOFT-delete the related invoices. A HARD delete vanishes from
-            //    the DB and is therefore never returned as a tombstone on the
-            //    next delta sync — so the offline-first billing page would keep
-            //    showing the cancelled appointment's invoice forever. Setting
-            //    DeletedAt + UpdatedAt makes the sync engine remove it from the
-            //    local cache on the next pull.
+            // 1. Mark the related bills CANCELLED and keep them on record (Dec 2026).
+            //    They used to be soft-deleted, which took the bill out of every list and
+            //    left a gap in the bill numbers with nothing to explain it. No money has
+            //    been taken on them (checked above), so they are simply voided to ₹0 —
+            //    the same shape the approval path leaves a cancelled paid bill in
+            //    (ReviewApprovalCommand.ApplyCancelAppointmentAsync).
             var invoices = await _context.Invoices
                 .Where(i => i.AppointmentId == request.AppointmentId && i.HospitalId == hospitalId && i.DeletedAt == null)
                 .ToListAsync(cancellationToken);
@@ -164,7 +164,11 @@ public class UpdateAppointmentStatusCommandHandler : IRequestHandler<UpdateAppoi
             var invoiceDisplayIds = invoices.Select(i => i.InvoiceId).ToList();
             foreach (var invoice in invoices)
             {
-                invoice.DeletedAt = cancelNow;
+                invoice.Status = "CANCELLED";
+                invoice.PaidAmount = 0;
+                invoice.PaidAt = null;
+                invoice.DiscountAmount = invoice.GrossAmount; // fully voided → net 0
+                invoice.TotalAmount = 0;
                 invoice.UpdatedAt = cancelNow;
             }
 

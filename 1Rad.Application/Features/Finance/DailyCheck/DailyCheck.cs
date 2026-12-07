@@ -130,12 +130,11 @@ public class GetDailyCheckQueryHandler : IRequestHandler<GetDailyCheckQuery, Dai
         }
 
         // ── Money in and the cash book.
-        var pays = await _db.Payments.AsNoTracking()
-            .Where(p => p.HospitalId == h && p.CreatedAt >= s && p.CreatedAt <= e)
-            .GroupBy(p => p.PaymentMethod).Select(g => new { Mode = g.Key, Net = g.Sum(p => p.Amount) }).ToListAsync(ct);
-        var byMode = pays.Select(p => new { Mode = DayBookModes.Normalise(p.Mode), p.Net }).Where(p => p.Mode != null).ToList();
-        var moneyIn = byMode.Sum(p => p.Net);
-        var cash = byMode.Where(p => p.Mode == "CASH").Sum(p => p.Net);
+        //    Counted as the cash book counts it: advances kept at the counter are money in,
+        //    and cash is what the day added to the drawer after expenses and payouts.
+        var moves = await DayBookMoves.ListAsync(_db, h, s, e, ct);
+        var moneyIn = moves.Where(DayBookMoves.IsMoneyIn).Sum(m => m.Amount);
+        var cash = DayBookMoves.CashNet(moves);
         var close = await _db.DayCloses.AsNoTracking().Where(d => d.HospitalId == h && d.BusinessDate == day)
             .Select(d => new { d.Variance, d.DifferenceReason, d.ClosedByName }).FirstOrDefaultAsync(ct);
         if (close == null && day < today && Math.Abs(cash) > Paisa)
@@ -147,7 +146,10 @@ public class GetDailyCheckQueryHandler : IRequestHandler<GetDailyCheckQuery, Dai
 
         var order = new[] { "high", "medium", "low" };
         var passed = new[] { "NO_BILL", "CANCELLED_VISIT", "PAID_MISMATCH", "TOTAL_MISMATCH", "SHARE_ON_CANCELLED", "DUPLICATE", "NOT_CLOSED", "CASH_DIFFERENCE" }
-            .Where(k => issues.All(i => i.Kind != k)).ToList();
+            .Where(k => issues.All(i => i.Kind != k))
+            // A drawer that was never counted has passed neither drawer check.
+            .Where(k => close != null || (k != "NOT_CLOSED" && k != "CASH_DIFFERENCE"))
+            .ToList();
         var live = bills.Where(b => !Cancelled(b.Status) && b.CreatedAt >= s && b.CreatedAt <= e).ToList();
         return new DailyCheckDto(day,
             new DailyCheckCounts(visits.Count(v => !Cancelled(v.Status)), visits.Count(v => Cancelled(v.Status)),

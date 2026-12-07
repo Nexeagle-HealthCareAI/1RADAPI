@@ -73,4 +73,23 @@ public class DailyCheckTests : BaseHandlerTest
         r.Issues.Single(i => i.Kind == "PAID_MISMATCH").Amount.Should().Be(-500);
         r.Issues.First().Severity.Should().Be("high");
     }
+
+    [Fact]
+    public async Task An_open_day_passes_no_drawer_check_and_counts_cash_as_the_cash_book_does()
+    {
+        var a = Visit("COMPLETED");
+        Bill(a, 900, 900, "PAID");
+        Context.CreditTransactions.Add(new CreditTransaction { HospitalId = HospitalId, PatientId = a.PatientId, Type = "ADVANCE", Amount = 400, PaymentMethod = "CASH" });
+        Context.Expenses.Add(new Expense { HospitalId = HospitalId, Amount = 200, Status = "Paid", PaymentMode = "CASH", Description = "Gel", Category = "Other", PaidAt = DateTime.UtcNow });
+        await SaveChangesAsync();
+
+        var r = await Run();
+
+        r.Counts.Closed.Should().BeFalse();
+        r.Passed.Should().NotContain("NOT_CLOSED");
+        r.Passed.Should().NotContain("CASH_DIFFERENCE");
+        r.Passed.Should().Contain("NO_BILL");
+        r.Counts.MoneyIn.Should().Be(1300);
+        r.Counts.Cash.Should().Be(1100);
+    }
 }
